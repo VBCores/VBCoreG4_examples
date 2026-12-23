@@ -1,5 +1,6 @@
 
 // По умолчанию датчик мотора подключен к SPI1
+// Используется STM32duino 3.1.0
 // Используется библиотека SimpleFOC 2.4.0
 // Инструкция как работать с bldc двигателем https://docs.simplefoc.com/bldcmotor 
 // Pinout bldc driver https://vbcores.ru/hardware/bldc-driver/
