@@ -1,110 +1,168 @@
+// По умолчанию датчик мотора подключен к SPI1
+// Используется STM32duino 3.1.0
+// Используется библиотека SimpleFOC 2.4.0
+// Инструкция по работе с BLDC двигателем: https://docs.simplefoc.com/bldcmotor
+// Pinout BLDC driver: https://vbcores.ru/hardware/bldc-driver/
+
 #include <VBCoreG4_arduino_system.h>
 #include <SimpleFOC.h>
-#define EN_GATE PB3 // PB3 - включает/отключает драйвер
 
-SPIClass SPI_3(PC12, PC11, PC10);
+#define NSLEEP PB3
+#define NFAULT PB5
 
-// MagneticSensorSPI(int cs, float _cpr, int _angle_register)
-//  cs              - SPI chip select pin 
-//  bit_resolution - magnetic sensor resolution
-//  angle_register  - (optional) angle read register - default 0x3FFF
-MagneticSensorSPI sensor = MagneticSensorSPI(PA15, 14, 0x3FFF);
+// 0 — SPI1, 1 — SPI3
+#define USE_SPI3 0
 
-float sensitivity = 45.0; // mV/A 
+constexpr float SUPPLY_VOLTAGE = 24.0f;
+constexpr float VOLTAGE_LIMIT = 12.0f;
+constexpr long PWM_FREQ = 20000;
+constexpr uint32_t FOC_FREQ = 1500;
 
-// InlineCurrentSensor constructor
-//  - mVpA  - mV per Amp ratio
-//  - phA   - A phase adc pin
-//  - phB   - B phase adc pin
-//  - phC   - C phase adc pin (optional)
-//                                                          phA  phB  phC
-InlineCurrentSense current_sense = InlineCurrentSense(45.0, PC1, PC2, PC3); 
+// Количество пар полюсов двигателя
+BLDCMotor motor = BLDCMotor(14);
 
-BLDCMotor motor = BLDCMotor(11); //11 -пар полюсов
+BLDCDriver3PWM driver = BLDCDriver3PWM(
+    PA8, PA9, PA10,
+    PB13, PB14, PB15
+);
 
-//  BLDCDriver3PWM( int phA, int phB, int phC)
-//  - phA, phB, phC - A,B,C phase pwm pins
-BLDCDriver3PWM driver = BLDCDriver3PWM(PA10, PA9, PA8);
+#if USE_SPI3
+SPIClass sensor_spi(PC12, PC11, PC10);
+MagneticSensorSPI sensor = MagneticSensorSPI(PA_15_ALT1, 14, 0x3FFF);
+#else
+SPIClass sensor_spi(PA7, PA6, PA5);
+MagneticSensorSPI sensor = MagneticSensorSPI(PA4, 14, 0x3FFF);
+#endif
 
+// Таймер управления двигателем
 HardwareTimer *timer = new HardwareTimer(TIM7);
 
+// Заданное напряжение
+volatile float target_voltage = 0.0f;
+
+// Флаг ошибки драйвера
+volatile bool driver_fault = false;
+
+// Управление через Serial
 Commander command = Commander(Serial);
-void doTarget(char* cmd) { command.scalar(&motor.target, cmd);}
-//Serial.println(digitalRead(PB5)); }
+
+
+void doTarget(char* cmd) {
+  float value = target_voltage;
+
+  command.scalar(&value, cmd);
+
+  if (value >= -VOLTAGE_LIMIT && value <= VOLTAGE_LIMIT) {
+    target_voltage = value;
+  }
+  else {
+    Serial.println("Target voltage out of range");
+  }
+}
+
+
+void stopWithError(const char* message) {
+  digitalWrite(NSLEEP, LOW);
+
+  Serial.println(message);
+
+  while (true) {
+    delay(1000);
+  }
+}
+
+
+void FOC_func() {
+  if (digitalRead(NFAULT) == LOW) {
+    digitalWrite(NSLEEP, LOW);
+    driver_fault = true;
+  }
+
+  if (driver_fault) {
+    return;
+  }
+
+  motor.loopFOC();
+  motor.move(target_voltage);
+}
+
+
 void setup() {
+  Serial.begin(115200);
+  motor.useMonitoring(Serial);
 
-Serial.begin(115200);
- motor.useMonitoring(Serial);
+  pinMode(NFAULT, INPUT_PULLUP);
+  pinMode(NSLEEP, OUTPUT);
 
-  pinMode(PB5, INPUT);
-  pinMode(EN_GATE, OUTPUT);
-  
+  digitalWrite(NSLEEP, LOW);
 
-  pinMode(PB15, OUTPUT);
-  pinMode(PB14, OUTPUT);
-  pinMode(PB13, OUTPUT);
-  digitalWrite(PB15, HIGH);
-  digitalWrite(PB14, HIGH);
-  digitalWrite(PB13, HIGH);
-  
-  digitalWrite(EN_GATE, HIGH);
-  delay(10);
-  // driver config
-  driver.voltage_power_supply = 12;
-  driver.init();
-  driver.enable();
-
-  
-  // set torque mode:
-  motor.torque_controller = TorqueControlType::voltage; 
-  // set motion control loop to be used
-  motor.controller = MotionControlType::torque;
-
-
-  // initialise magnetic sensor hardware
-  sensor.init(&SPI_3);
-  // link the motor to the encoder
+  // Инициализация датчика положения
+  sensor.init(&sensor_spi);
   motor.linkSensor(&sensor);
-  // link the motor to the driver
+
+  // Инициализация драйвера
+  driver.voltage_power_supply = SUPPLY_VOLTAGE;
+  driver.pwm_frequency = PWM_FREQ;
+
+  if (!driver.init()) {
+    stopWithError("Driver initialization failed");
+  }
+
+  driver.disable();
   motor.linkDriver(&driver);
-  current_sense.init();
-  current_sense.linkDriver(&driver);
-  // link the current sense to the motor
-  motor.linkCurrentSense(&current_sense);
 
-  motor.current_limit = 1.94;
-  motor.voltage_limit = 15;
-  motor.velocity_limit = 5.5; // rad/sec
-  // initialize motor
-  motor.init();
-  // align encoder and start FOC
-  motor.initFOC();
+  // Включение драйвера
+  digitalWrite(NSLEEP, HIGH);
+  delay(10);
 
+  if (digitalRead(NFAULT) == LOW) {
+    stopWithError("DRV8328B fault");
+  }
 
- // add target command T
-  command.add('T', doTarget, "target current");
+  // Настройка двигателя
+  motor.foc_modulation = FOCModulationType::SpaceVectorPWM;
+  motor.controller = MotionControlType::torque;
+  motor.torque_controller = TorqueControlType::voltage;
 
-  Serial.println(F("Motor ready."));
-  _delay(1000);
+  motor.voltage_limit = VOLTAGE_LIMIT;
 
+  // Инициализация двигателя
+  if (!motor.init()) {
+    stopWithError("Motor initialization failed");
+  }
+
+  // Калибровка и инициализация FOC
+  if (!motor.initFOC()) {
+    stopWithError("FOC initialization failed");
+  }
+
+  if (digitalRead(NFAULT) == LOW) {
+    stopWithError("DRV8328B fault");
+  }
+
+  motor.move(0.0f);
+
+  // Настройка команды управления
+  command.add('T', doTarget, "target voltage");
+
+  // Настройка таймера FOC
   timer->pause();
-  timer->setOverflow(1500, HERTZ_FORMAT);
+  timer->setOverflow(FOC_FREQ, HERTZ_FORMAT);
   timer->attachInterrupt(FOC_func);
   timer->refresh();
   timer->resume();
+
+  Serial.println("Motor ready");
+  Serial.println("Enter target voltage, for example T1");
 }
 
-int t;
+
 void loop() {
-  // main FOC algorithm function
- // motor.loopFOC();
+  if (driver_fault) {
+    timer->pause();
+    motor.disable();
+    stopWithError("DRV8328B fault");
+  }
 
-  // Motion control function
-  motor.move();
-
-  // user communication
   command.run();
-}
-void FOC_func(){
-  motor.loopFOC();
 }
